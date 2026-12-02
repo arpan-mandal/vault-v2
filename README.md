@@ -114,40 +114,6 @@ PORT=3000
 
 When deployed through Pterodactyl, `SERVER_PORT` is detected automatically from the instance and takes priority.
 
-### Streaming & Zero-Copy I/O Options
-
-All streaming parameters have safe defaults and are optional in `.env`:
-
-```env
-# Stream buffer size per transfer in bytes (default: 65536 = 64 KiB, clamped 4 KiB..1 MiB)
-STREAM_HIGH_WATER_MARK=65536
-
-# Enable Nginx X-Accel-Redirect zero-copy file delivery (default: false)
-X_ACCEL_REDIRECT=false
-X_ACCEL_PREFIX=/_vault_internal
-
-# Express trust proxy setting when behind Nginx / Caddy / Cloudflare (default: false)
-TRUST_PROXY=false
-
-# HTTP request timeout in ms; 0 disables fixed wall-clock cutoffs for slow multi-GB uploads
-REQUEST_TIMEOUT_MS=0
-
-# Optional per-upload inactivity timeout in ms (0 disables)
-UPLOAD_TIMEOUT_MS=0
-
-# Zip compression level for folder downloads (0..9, default: 6)
-ZIP_COMPRESSION_LEVEL=6
-```
-
-## Streaming I/O Architecture
-
-Vault v2 streams uploads and downloads with bounded application memory regardless of file size:
-
-* **Direct-to-Disk Uploads**: Multipart (`busboy`) and raw binary (`application/octet-stream` with `?filename=...` or `X-File-Name`) uploads stream directly to exclusive (`O_EXCL`) temporary files on the same filesystem as `uploads/`. File contents are never buffered into RAM, backpressure is propagated from disk to the socket, quotas and `MAX_FILE_SIZE` are enforced incrementally mid-stream, and completed files are committed atomically without overwriting concurrent uploads.
-* **Zero-Copy & Streaming Downloads**:
-  * **Nginx `X-Accel-Redirect` (preferred when behind Nginx)**: After authenticating and authorizing the request, Vault returns `X-Accel-Redirect` pointing to an `internal;` Nginx location so the kernel serves the file via `sendfile` without passing file bytes through Node.js.
-  * **Bounded-Memory Node.js Streaming (fallback)**: Streams files with `fs.createReadStream()` + `stream/promises.pipeline()` using a bounded `highWaterMark`, supporting `Range` (`206 Partial Content`), `416 Range Not Satisfiable`, `HEAD`, `ETag`/`304`, `Last-Modified`, and immediate stream cleanup on client disconnect.
-
 ## Pterodactyl
 
 Set the main file to:
@@ -183,40 +149,6 @@ The `.env` file also contains private configuration and should not be made publi
 The application can be used behind Nginx, Nginx Proxy Manager, Caddy, Cloudflare, or another reverse proxy.
 
 If large uploads are enabled, make sure the proxy also allows the required request size. A proxy-side upload limit can reject a file before it reaches the Node.js application.
-
-### Nginx (Zero-Copy & Streaming)
-
-A complete production template is provided in [`deploy/nginx.conf.example`](deploy/nginx.conf.example). Key directives:
-
-1. **`proxy_request_buffering off;`** on `location = /upload` (with `proxy_http_version 1.1;`) so Nginx streams incoming upload bytes directly to Vault instead of spooling multi-GB bodies to disk twice.
-2. **`client_max_body_size 5G;`** (or `0` to let Vault's `MAX_FILE_SIZE` enforce the limit) and generous **`proxy_read_timeout 3600s;`** / **`proxy_send_timeout 3600s;`**.
-3. **Internal `X-Accel-Redirect` location** with `internal;`, `alias /path/to/vault-v2/uploads/;`, `sendfile on;`, and `tcp_nopush on;` (plus `X_ACCEL_REDIRECT=true`, `X_ACCEL_PREFIX=/_vault_internal`, and `TRUST_PROXY=loopback` in Vault's `.env`). Direct requests to `/_vault_internal/...` are rejected by Nginx with `404`.
-
-### Nginx Proxy Manager / Caddy / Cloudflare
-
-* **Nginx Proxy Manager**: Add `proxy_request_buffering off; client_max_body_size 0;` in the proxy host's **Advanced** custom Nginx configuration tab.
-* **Caddy**: Streams request and response bodies by default without buffering to disk (`reverse_proxy 127.0.0.1:3000`). Set `TRUST_PROXY=loopback` in `.env` and keep `X_ACCEL_REDIRECT=false`.
-* **Cloudflare**: Note that Cloudflare's free/pro plans enforce a per-request upload body limit (typically 100 MB on Free/Pro) at the edge; bypass proxy buffering/orange-cloud for multi-GB uploads or use a direct DNS-only subdomain.
-
-## Testing & Benchmarks
-
-Run the automated test suite:
-
-```bash
-npm test
-```
-
-Run the streaming I/O memory, throughput, and event-loop benchmark (100 MB, 500 MB, 1 GB, and concurrent 4x 250 MB transfers):
-
-```bash
-npm run bench
-```
-
-For a quick 100 MB smoke benchmark:
-
-```bash
-node bench/io-benchmark.js --quick
-```
 
 ## Updating
 

@@ -41,16 +41,14 @@ function watchBrandIntegrity() {
   });
 }
 verifyBrandIntegrity();
-
+watchBrandIntegrity();
 const ENV_PATH = path.join(__dirname, '.env');
 const DEFAULT_ADMIN_USERNAME = 'admin';
 const DEFAULT_ADMIN_PASSWORD = 'changeme';
 let FIRST_RUN = false;
-
 function generateSessionSecret() {
   return crypto.randomBytes(48).toString('hex');
 }
-
 function ensureEnvFile() {
   if (fs.existsSync(ENV_PATH)) return;
   const generatedSecret = generateSessionSecret();
@@ -65,7 +63,6 @@ function ensureEnvFile() {
     }
   }
 }
-
 function ensureSessionSecret() {
   if (process.env.SESSION_SECRET) return;
   const generatedSecret = generateSessionSecret();
@@ -81,38 +78,113 @@ function ensureSessionSecret() {
     process.exit(1);
   }
 }
-
+ensureEnvFile();
+require('dotenv').config({ path: ENV_PATH });
+ensureSessionSecret();
 const express = require('express');
 const session = require('express-session');
+const multer = require('multer');
 const bcrypt = require('bcryptjs');
-
-const { loadStreamingConfig } = require('./lib/config');
-const {
-  INTERNAL_TEMP_DIR_NAME,
-  isInternalEntry,
-  resolveSafePath,
-  assertNoSymlinkEscape,
-  isValidEntryName,
-  getStagingDir,
-  TempRegistry,
-  calculateDirSizeAsync,
-  QuotaManager,
-  cleanupStaleTempFiles,
-} = require('./lib/storage');
-const { createUploadHandler, UploadError } = require('./lib/upload');
-const { serveFile, streamZipOfDirectory } = require('./lib/download');
-
+const archiver = require('archiver');
+const db = require('./db');
+const app = express();
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  next();
+});
+const PORT = process.env.SERVER_PORT || process.env.PORT || 3000;
+const PORT_SOURCE = process.env.SERVER_PORT
+  ? 'Pterodactyl allocation (SERVER_PORT)'
+  : process.env.PORT
+    ? '.env (PORT)'
+    : 'default';
+const MAX_FILE_SIZE = parseInt(process.env.MAX_FILE_SIZE) || 104857600;
+const UPLOAD_DIR = path.join(__dirname, 'uploads');
 const DEFAULT_CAPTION_TEMPLATE = BRAND.caption;
-const IMAGE_EXT = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'svg'];
-const VIDEO_EXT = ['mp4', 'webm', 'ogv', 'mov', 'm4v'];
-const AUDIO_EXT = ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac'];
-const PDF_EXT = ['pdf'];
-const ASSIGNABLE_PERMISSIONS = ['share', 'download'];
-
+if (!fs.existsSync(UPLOAD_DIR)) {
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
+const TEMP_DIR = path.join(__dirname, 'temp');
+if (!fs.existsSync(TEMP_DIR)) {
+  fs.mkdirSync(TEMP_DIR, { recursive: true });
+}
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(express.static('public'));
+app.use(session({
+  secret: process.env.SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    secure: false,
+    httpOnly: true,
+    maxAge: 86400000
+  }
+}));
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, TEMP_DIR);
+  },
+  filename: (req, file, cb) => {
+    const timestamp = Date.now();
+    const random = Math.random().toString(36).substring(7);
+    const sanitized = file.originalname.replace(/[^a-zA-Z0-9.-]/g, '_');
+    cb(null, `${timestamp}-${random}-${sanitized}`);
+  }
+});
+const upload = multer({
+  storage: storage,
+  limits: { fileSize: MAX_FILE_SIZE }
+});
+const requireAuth = (req, res, next) => {
+  if (!req.session.userId) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  next();
+};
+const requireAdmin = (req, res, next) => {
+  if (!req.session.userId) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  if (req.session.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin access required' });
+  }
+  next();
+};
+function requirePermission(permission) {
+  return (req, res, next) => {
+    if (!req.session.userId) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    if (req.session.role === 'admin' || (req.session.permissions || []).includes(permission)) {
+      return next();
+    }
+    return res.status(403).json({ error: 'You do not have permission to do that' });
+  };
+}
+function resolveSafePath(rawPath) {
+  let cleaned;
+  try {
+    cleaned = decodeURIComponent(rawPath || '');
+  } catch {
+    return null;
+  }
+  if (cleaned.startsWith('/')) cleaned = cleaned.substring(1);
+  const fullPath = path.join(UPLOAD_DIR, cleaned);
+  const normalizedRoot = path.join(UPLOAD_DIR, path.sep);
+  if (fullPath !== UPLOAD_DIR && !fullPath.startsWith(normalizedRoot)) {
+    return null;
+  }
+  return fullPath;
+}
 function escapeHtml(str) {
   return String(str).replace(/[&<>"]/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m]));
 }
-
+function sendNotFoundPage(res) {
+  return res.status(404).sendFile(path.join(__dirname, 'public', '404.html'));
+}
 function formatBytesServer(bytes) {
   if (!bytes) return '0 B';
   const k = 1024;
@@ -120,7 +192,10 @@ function formatBytesServer(bytes) {
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
-
+const IMAGE_EXT = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'svg'];
+const VIDEO_EXT = ['mp4', 'webm', 'ogv', 'mov', 'm4v'];
+const AUDIO_EXT = ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac'];
+const PDF_EXT = ['pdf'];
 function mediaKindOf(name) {
   const e = path.extname(name).slice(1).toLowerCase();
   if (IMAGE_EXT.includes(e)) return 'image';
@@ -129,7 +204,6 @@ function mediaKindOf(name) {
   if (PDF_EXT.includes(e)) return 'pdf';
   return null;
 }
-
 function getMimeType(name) {
   const e = path.extname(name).slice(1).toLowerCase();
   const mimeTypes = {
@@ -141,314 +215,230 @@ function getMimeType(name) {
   };
   return mimeTypes[e] || 'application/octet-stream';
 }
-
-function createVaultApp(options = {}) {
-  const db = options.db || require('./db');
-  const uploadDir = path.resolve(options.uploadDir || path.join(__dirname, 'uploads'));
-  const tempDir = path.resolve(options.tempDir || path.join(__dirname, 'temp'));
-  const streamingConfig = options.config || loadStreamingConfig(options.env || process.env);
-  const adminUsername = options.adminUsername !== undefined ? options.adminUsername : process.env.ADMIN_USERNAME;
-  const adminPassword = options.adminPassword !== undefined ? options.adminPassword : process.env.ADMIN_PASSWORD;
-  const sessionSecret = options.sessionSecret || process.env.SESSION_SECRET || generateSessionSecret();
-
-  if (!fs.existsSync(uploadDir)) {
-    fs.mkdirSync(uploadDir, { recursive: true });
-  }
-  if (!fs.existsSync(tempDir)) {
-    fs.mkdirSync(tempDir, { recursive: true });
-  }
-
-  const stagingDir = getStagingDir(uploadDir, tempDir);
-  const tempRegistry = new TempRegistry();
-  tempRegistry.registerShutdownHooks();
-
-  const getQuotaLimitBytes = async () => {
-    const settingMB = parseInt(await db.getSetting('total_space_mb', ''), 10);
-    if (!isNaN(settingMB) && settingMB > 0) {
-      return settingMB * 1024 * 1024;
+function calculateDirSize(dirPath) {
+  let totalSize = 0;
+  const walk = (dir) => {
+    try {
+      const items = fs.readdirSync(dir);
+      for (const item of items) {
+        const itemPath = path.join(dir, item);
+        const stat = fs.statSync(itemPath);
+        if (stat.isDirectory()) walk(itemPath);
+        else totalSize += stat.size;
+      }
+    } catch (err) {
+      console.error('Error calculating size:', err);
     }
-    return null;
   };
-
-  const quotaManager = new QuotaManager(uploadDir, getQuotaLimitBytes);
-
-  // Clean up orphaned partial uploads from prior crashes without blocking startup
-  cleanupStaleTempFiles(tempDir, { maxAgeMs: 3600000, onlyUploadParts: false }).catch(() => {});
-  if (stagingDir !== tempDir) {
-    cleanupStaleTempFiles(stagingDir, { maxAgeMs: 0, onlyUploadParts: true }).catch(() => {});
-  } else {
-    cleanupStaleTempFiles(stagingDir, { maxAgeMs: 5000, onlyUploadParts: true }).catch(() => {});
+  walk(dirPath);
+  return totalSize;
+}
+function calculateTotalStorage() {
+  return calculateDirSize(UPLOAD_DIR);
+}
+async function getStorageInfo() {
+  const used = calculateTotalStorage();
+  let total = null;
+  const settingMB = parseInt(await db.getSetting('total_space_mb', ''), 10);
+  if (!isNaN(settingMB) && settingMB > 0) {
+    total = settingMB * 1024 * 1024;
   }
-
-  const cleanupInterval = setInterval(() => {
-    cleanupStaleTempFiles(tempDir, { maxAgeMs: 3600000, onlyUploadParts: false }).catch(err => {
-      console.error('Temp cleanup error:', err);
-    });
-    if (stagingDir !== tempDir) {
-      cleanupStaleTempFiles(stagingDir, { maxAgeMs: 3600000, onlyUploadParts: true }).catch(err => {
-        console.error('Staging cleanup error:', err);
+  const free = total !== null ? Math.max(total - used, 0) : null;
+  const percentUsed = total ? Math.min(100, (used / total) * 100) : null;
+  return { used, total, free, percentUsed };
+}
+function streamZipOfDirectory(res, dirPath, zipName) {
+  res.attachment(zipName);
+  const archive = archiver('zip', { zlib: { level: 9 } });
+  archive.on('error', (err) => {
+    console.error('Zip stream error:', err);
+    if (!res.headersSent) res.status(500);
+    res.end();
+  });
+  archive.pipe(res);
+  archive.directory(dirPath, path.basename(dirPath));
+  archive.finalize();
+}
+app.post('/login', async (req, res) => {
+  const { username, password } = req.body;
+  if (username && password && username === process.env.ADMIN_USERNAME &&
+      password === process.env.ADMIN_PASSWORD) {
+    req.session.userId = username;
+    req.session.role = 'admin';
+    req.session.permissions = ['view', 'download', 'share'];
+    return res.json({ success: true, role: 'admin', permissions: req.session.permissions });
+  }
+  try {
+    const user = username ? await db.getUser(username) : null;
+    if (user && bcrypt.compareSync(password || '', user.passwordHash)) {
+      req.session.userId = user.username;
+      req.session.role = 'subuser';
+      req.session.permissions = user.permissions;
+      return res.json({ success: true, role: 'subuser', permissions: user.permissions });
+    }
+  } catch (err) {
+    console.error('Login lookup error:', err);
+  }
+  res.status(401).json({ error: 'Invalid credentials' });
+});
+app.post('/logout', (req, res) => {
+  req.session.destroy();
+  res.json({ success: true });
+});
+app.get('/check-auth', (req, res) => {
+  res.json({
+    authenticated: !!req.session.userId,
+    role: req.session.role || null,
+    permissions: req.session.permissions || []
+  });
+});
+app.get('/storage', requirePermission('view'), async (req, res) => {
+  res.json(await getStorageInfo());
+});
+app.get('/files/*', requirePermission('view'), async (req, res) => {
+  const filePath = decodeURIComponent(req.params[0] || '').replace(/^\/+/, '');
+  const fullPath = resolveSafePath(filePath);
+  if (!fullPath) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  try {
+    if (!fs.existsSync(fullPath)) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+    const stat = fs.statSync(fullPath);
+    if (stat.isDirectory()) {
+      const files = fs.readdirSync(fullPath);
+      const items = [];
+      for (const file of files) {
+        const itemPath = path.join(fullPath, file);
+        const itemStat = fs.statSync(itemPath);
+        const relativePath = filePath ? path.join(filePath, file) : file;
+        const isDir = itemStat.isDirectory();
+        items.push({
+          name: file,
+          path: relativePath.split(path.sep).join('/'),
+          isDirectory: isDir,
+          size: isDir ? calculateDirSize(itemPath) : itemStat.size,
+          modified: itemStat.mtime
+        });
+      }
+      items.sort((a, b) => {
+        if (a.isDirectory && !b.isDirectory) return -1;
+        if (!a.isDirectory && b.isDirectory) return 1;
+        return a.name.localeCompare(b.name);
+      });
+      res.json({
+        currentPath: filePath,
+        items: items,
+        storage: await getStorageInfo()
+      });
+    } else {
+      res.json({
+        isFile: true,
+        path: filePath,
+        size: stat.size
       });
     }
-  }, 3600000);
-  if (typeof cleanupInterval.unref === 'function') {
-    cleanupInterval.unref();
+  } catch (error) {
+    res.status(500).json({ error: error.message });
   }
-
-  const app = express();
-  app.disable('x-powered-by');
-  if (streamingConfig.trustProxy !== false) {
-    app.set('trust proxy', streamingConfig.trustProxy);
+});
+app.post('/upload', requireAdmin, upload.single('file'), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: 'No file uploaded' });
   }
-
-  app.use((req, res, next) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'same-origin');
-    next();
-  });
-
-  app.use(express.json());
-  app.use(express.urlencoded({ extended: true }));
-  app.use(express.static(path.join(__dirname, 'public')));
-  app.use(session({
-    secret: sessionSecret,
-    resave: false,
-    saveUninitialized: false,
-    cookie: {
-      secure: streamingConfig.trustProxy ? 'auto' : false,
-      httpOnly: true,
-      maxAge: 86400000
-    }
-  }));
-
-  const requireAdmin = (req, res, next) => {
-    if (!req.session.userId) {
-      return res.status(401).json({ error: 'Unauthorized' });
-    }
-    if (req.session.role !== 'admin') {
-      return res.status(403).json({ error: 'Admin access required' });
-    }
-    next();
-  };
-
-  function requirePermission(permission) {
-    return (req, res, next) => {
-      if (!req.session.userId) {
-        return res.status(401).json({ error: 'Unauthorized' });
-      }
-      if (req.session.role === 'admin' || (req.session.permissions || []).includes(permission)) {
-        return next();
-      }
-      return res.status(403).json({ error: 'You do not have permission to do that' });
-    };
+  const cleanup = () => { if (fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); };
+  const info = await getStorageInfo();
+  if (info.total !== null && (info.used + req.file.size) > info.total) {
+    cleanup();
+    return res.status(400).json({ error: 'Not enough storage space available' });
   }
-
-  function sendNotFoundPage(res) {
-    return res.status(404).sendFile(path.join(__dirname, 'public', '404.html'));
+  const targetPath = req.body.currentPath || '';
+  const targetDir = resolveSafePath(targetPath);
+  const originalFilename = req.file.originalname.replace(/[^a-zA-Z0-9.-]/g, '_');
+  if (!targetDir) {
+    cleanup();
+    return res.status(403).json({ error: 'Forbidden' });
   }
-
-  const handleUpload = createUploadHandler({
-    uploadDir,
-    stagingDir,
-    config: streamingConfig,
-    quotaManager,
-    tempRegistry,
-  });
-
-  app.post('/login', async (req, res) => {
-    const { username, password } = req.body;
-    if (username && password && username === adminUsername && password === adminPassword) {
-      req.session.userId = username;
-      req.session.role = 'admin';
-      req.session.permissions = ['view', 'download', 'share'];
-      return res.json({ success: true, role: 'admin', permissions: req.session.permissions });
+  const targetFile = path.join(targetDir, originalFilename);
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+  }
+  try {
+    let finalPath = targetFile;
+    let counter = 1;
+    while (fs.existsSync(finalPath)) {
+      const ext = path.extname(originalFilename);
+      const basename = path.basename(originalFilename, ext);
+      finalPath = path.join(targetDir, `${basename} (${counter})${ext}`);
+      counter++;
     }
-    try {
-      const user = username ? await db.getUser(username) : null;
-      if (user && bcrypt.compareSync(password || '', user.passwordHash)) {
-        req.session.userId = user.username;
-        req.session.role = 'subuser';
-        req.session.permissions = user.permissions;
-        return res.json({ success: true, role: 'subuser', permissions: user.permissions });
-      }
-    } catch (err) {
-      console.error('Login lookup error:', err);
-    }
-    res.status(401).json({ error: 'Invalid credentials' });
-  });
-
-  app.post('/logout', (req, res) => {
-    req.session.destroy();
-    res.json({ success: true });
-  });
-
-  app.get('/check-auth', (req, res) => {
+    fs.renameSync(req.file.path, finalPath);
     res.json({
-      authenticated: !!req.session.userId,
-      role: req.session.role || null,
-      permissions: req.session.permissions || []
-    });
-  });
-
-  app.get('/storage', requirePermission('view'), async (req, res) => {
-    res.json(await quotaManager.getStorageInfo({ refresh: true }));
-  });
-
-  app.get('/files/*', requirePermission('view'), async (req, res) => {
-    let filePath;
-    try {
-      filePath = decodeURIComponent(req.params[0] || '').replace(/^\/+/, '');
-    } catch {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
-    const fullPath = resolveSafePath(uploadDir, filePath);
-    if (!fullPath) {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
-
-    const safety = await assertNoSymlinkEscape(uploadDir, fullPath, { mustExist: true });
-    if (!safety.ok) {
-      if (safety.reason === 'not_found') {
-        return res.status(404).json({ error: 'Not found' });
+      success: true,
+      file: {
+        name: path.basename(finalPath),
+        path: targetPath ? path.join(targetPath, path.basename(finalPath)) : path.basename(finalPath)
       }
-      if (safety.reason === 'symlink' || safety.reason === 'traversal' || safety.reason === 'forbidden') {
-        return res.status(403).json({ error: 'Forbidden' });
-      }
-      return res.status(500).json({ error: 'Failed to read path' });
-    }
-
-    try {
-      const stat = safety.stat;
-      if (stat.isDirectory()) {
-        const entries = await fs.promises.readdir(fullPath, { withFileTypes: true });
-        const items = [];
-        for (const entry of entries) {
-          if (isInternalEntry(entry.name) || entry.isSymbolicLink()) {
-            continue;
-          }
-          const itemPath = path.join(fullPath, entry.name);
-          let itemStat;
-          try {
-            itemStat = await fs.promises.lstat(itemPath);
-          } catch {
-            continue;
-          }
-          if (itemStat.isSymbolicLink()) continue;
-          const relativePath = filePath ? path.posix.join(filePath.replace(/\\/g, '/'), entry.name) : entry.name;
-          const isDir = itemStat.isDirectory();
-          items.push({
-            name: entry.name,
-            path: relativePath,
-            isDirectory: isDir,
-            size: isDir ? await calculateDirSizeAsync(itemPath) : itemStat.size,
-            modified: itemStat.mtime
-          });
-        }
-        items.sort((a, b) => {
-          if (a.isDirectory && !b.isDirectory) return -1;
-          if (!a.isDirectory && b.isDirectory) return 1;
-          return a.name.localeCompare(b.name);
-        });
-        res.json({
-          currentPath: filePath,
-          items: items,
-          storage: await quotaManager.getStorageInfo({ refresh: true })
-        });
-      } else {
-        res.json({
-          isFile: true,
-          path: filePath,
-          size: stat.size
-        });
-      }
-    } catch (error) {
-      res.status(500).json({ error: error.message });
-    }
-  });
-
-  app.post('/upload', requireAdmin, (req, res, next) => {
-    Promise.resolve(handleUpload(req, res)).catch(next);
-  });
-
-  app.get('/download/*', requirePermission('download'), async (req, res) => {
-    const result = await serveFile(req, res, {
-      uploadDir,
-      rawPath: req.params[0],
-      disposition: 'attachment',
-      config: streamingConfig,
-      getMimeType,
-      isPublicShare: false,
     });
-    if (result.status === 'not_found') {
-      return res.status(404).send('File not found');
-    }
-    if (result.status === 'directory') {
-      return streamZipOfDirectory(
-        req,
-        res,
-        result.fullPath,
-        `${path.basename(result.fullPath)}.zip`,
-        streamingConfig
-      );
-    }
-  });
-
-  app.get('/view/*', requirePermission('view'), async (req, res) => {
-    const result = await serveFile(req, res, {
-      uploadDir,
-      rawPath: req.params[0],
-      disposition: 'inline',
-      config: streamingConfig,
-      getMimeType,
-      isPublicShare: false,
+  } catch (error) {
+    cleanup();
+    res.status(500).json({ error: 'Failed to save file' });
+  }
+});
+app.get('/download/*', requirePermission('download'), (req, res) => {
+  const fullPath = resolveSafePath(req.params[0]);
+  if (!fullPath) {
+    return res.status(403).send('Forbidden');
+  }
+  if (!fs.existsSync(fullPath)) {
+    return res.status(404).send('File not found');
+  }
+  const stat = fs.statSync(fullPath);
+  if (stat.isDirectory()) {
+    return streamZipOfDirectory(res, fullPath, `${path.basename(fullPath)}.zip`);
+  }
+  res.download(fullPath, path.basename(fullPath));
+});
+app.get('/view/*', requirePermission('view'), (req, res) => {
+  const fullPath = resolveSafePath(req.params[0]);
+  if (!fullPath) {
+    return res.status(403).send('Forbidden');
+  }
+  if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
+    return res.status(404).send('File not found');
+  }
+  res.sendFile(fullPath);
+});
+function renderFolderSharePage(req, res, fullPath) {
+  let items = [];
+  try {
+    items = fs.readdirSync(fullPath).map(name => {
+      const p = path.join(fullPath, name);
+      const st = fs.statSync(p);
+      const isDir = st.isDirectory();
+      return { name, isDirectory: isDir, size: isDir ? calculateDirSize(p) : st.size };
     });
-    if (result.status === 'not_found' || result.status === 'directory') {
-      return res.status(404).send('File not found');
-    }
+  } catch (err) {
+    return res.status(500).send('Could not read this folder');
+  }
+  items.sort((a, b) => {
+    if (a.isDirectory && !b.isDirectory) return -1;
+    if (!a.isDirectory && b.isDirectory) return 1;
+    return a.name.localeCompare(b.name);
   });
-
-  async function renderFolderSharePage(req, res, fullPath) {
-    let items = [];
-    try {
-      const entries = await fs.promises.readdir(fullPath, { withFileTypes: true });
-      for (const entry of entries) {
-        if (isInternalEntry(entry.name) || entry.isSymbolicLink()) {
-          continue;
-        }
-        const p = path.join(fullPath, entry.name);
-        let st;
-        try {
-          st = await fs.promises.lstat(p);
-        } catch {
-          continue;
-        }
-        if (st.isSymbolicLink()) continue;
-        const isDir = st.isDirectory();
-        items.push({
-          name: entry.name,
-          isDirectory: isDir,
-          size: isDir ? await calculateDirSizeAsync(p) : st.size
-        });
-      }
-    } catch (err) {
-      return res.status(500).send('Could not read this folder');
-    }
-    items.sort((a, b) => {
-      if (a.isDirectory && !b.isDirectory) return -1;
-      if (!a.isDirectory && b.isDirectory) return 1;
-      return a.name.localeCompare(b.name);
-    });
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-    const host = req.headers['x-forwarded-host'] || req.get('host');
-    const basePath = req.originalUrl.split('?')[0].replace(/\/+$/, '');
-    const baseUrl = `${protocol}://${host}${basePath}`;
-    const folderName = path.basename(fullPath);
-    const rows = items.length
-      ? items.map(item => {
-          const itemUrl = `${baseUrl}/${encodeURIComponent(item.name)}`;
-          const icon = item.isDirectory
-            ? '<path d="M3 7a1 1 0 0 1 1-1h4l2 2h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.5"/>'
-            : '<path d="M6 3.5h8l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-16a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M14 3.5V8h4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>';
-          return `
+  const protocol = req.headers['x-forwarded-proto'] || req.protocol;
+  const host = req.headers['x-forwarded-host'] || req.get('host');
+  const basePath = req.originalUrl.split('?')[0].replace(/\/+$/, '');
+  const baseUrl = `${protocol}://${host}${basePath}`;
+  const folderName = path.basename(fullPath);
+  const rows = items.length
+    ? items.map(item => {
+        const itemUrl = `${baseUrl}/${encodeURIComponent(item.name)}`;
+        const icon = item.isDirectory
+          ? '<path d="M3 7a1 1 0 0 1 1-1h4l2 2h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.5"/>'
+          : '<path d="M6 3.5h8l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-16a1 1 0 0 1 1-1z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M14 3.5V8h4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>';
+        return `
         <div class="row">
           <a class="row-name" href="${escapeHtml(itemUrl)}">
             <svg viewBox="0 0 24 24" width="18" height="18" class="${item.isDirectory ? 'folder-ic' : ''}">${icon}</svg>
@@ -457,10 +447,10 @@ function createVaultApp(options = {}) {
           <span class="row-size">${formatBytesServer(item.size)}</span>
           <a class="row-dl" href="${escapeHtml(itemUrl)}?dl=1">Download</a>
         </div>`;
-        }).join('')
-      : '<div class="empty">This folder is empty.</div>';
-    res.set('Content-Type', 'text/html; charset=utf-8');
-    res.send(`<!DOCTYPE html>
+      }).join('')
+    : '<div class="empty">This folder is empty.</div>';
+  res.set('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -513,90 +503,62 @@ function createVaultApp(options = {}) {
   </div>
 </body>
 </html>`);
+}
+app.get('/share/*', async (req, res) => {
+  const fullPath = resolveSafePath(req.params[0]);
+  if (!fullPath) {
+    return res.status(403).send('Forbidden');
   }
-
-  app.get('/share/*', async (req, res) => {
-    const fullPath = resolveSafePath(uploadDir, req.params[0]);
-    if (!fullPath) {
-      return res.status(403).send('Forbidden');
+  if (!fs.existsSync(fullPath)) {
+    return sendNotFoundPage(res);
+  }
+  const stat = fs.statSync(fullPath);
+  if (stat.isDirectory()) {
+    if (fullPath === UPLOAD_DIR) {
+      return res.status(403).send('The root folder cannot be shared - share a specific folder instead.');
     }
-    const safety = await assertNoSymlinkEscape(uploadDir, fullPath, { mustExist: true });
-    if (!safety.ok) {
-      if (safety.reason === 'not_found') {
-        return sendNotFoundPage(res);
-      }
-      if (safety.reason === 'symlink' || safety.reason === 'traversal' || safety.reason === 'forbidden') {
-        return res.status(403).send('Forbidden');
-      }
-      return res.status(500).send('Failed to access shared resource');
+    if (req.query.dl === '1') {
+      return streamZipOfDirectory(res, fullPath, `${path.basename(fullPath)}.zip`);
     }
-
-    const stat = safety.stat;
-    if (stat.isDirectory()) {
-      if (fullPath === uploadDir) {
-        return res.status(403).send('The root folder cannot be shared - share a specific folder instead.');
-      }
-      if (req.query.dl === '1') {
-        return streamZipOfDirectory(req, res, fullPath, `${path.basename(fullPath)}.zip`, streamingConfig);
-      }
-      return renderFolderSharePage(req, res, fullPath);
+    return renderFolderSharePage(req, res, fullPath);
+  }
+  const name = path.basename(fullPath);
+  if (req.query.raw === '1') {
+    res.set('Content-Type', getMimeType(name));
+    res.set('Content-Disposition', 'inline');
+    return res.sendFile(fullPath);
+  }
+  const kind = mediaKindOf(name);
+  if (req.query.dl === '1' || !kind) {
+    return res.download(fullPath, name);
+  }
+  const protocol = req.headers['x-forwarded-proto'] || req.protocol;
+  const host = req.headers['x-forwarded-host'] || req.get('host');
+  const basePath = req.originalUrl.split('?')[0];
+  const absoluteBaseUrl = `${protocol}://${host}${basePath}`;
+  const rawUrl = `${absoluteBaseUrl}?raw=1`;
+  const dlUrl = `${absoluteBaseUrl}?dl=1`;
+  const mimeType = getMimeType(name);
+  let captionHtml = '';
+  try {
+    const enabled = (await db.getSetting('share_caption_enabled', '0')) === '1';
+    if (enabled) {
+      const template = await db.getSetting('share_caption_text', DEFAULT_CAPTION_TEMPLATE) || DEFAULT_CAPTION_TEMPLATE;
+      const typeLabel = kind === 'image' ? 'Photo' : kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : 'PDF';
+      const text = template.replace(/\{type\}/g, typeLabel).replace(/\{filename\}/g, name);
+      captionHtml = `<p class="caption">${escapeHtml(text)}</p>`;
     }
-
-    const name = path.basename(fullPath);
-    if (req.query.raw === '1') {
-      const result = await serveFile(req, res, {
-        uploadDir,
-        rawPath: req.params[0],
-        disposition: 'inline',
-        config: streamingConfig,
-        getMimeType,
-        isPublicShare: true,
-      });
-      if (result.status === 'not_found') return sendNotFoundPage(res);
-      return;
-    }
-
-    const kind = mediaKindOf(name);
-    if (req.query.dl === '1' || !kind) {
-      const result = await serveFile(req, res, {
-        uploadDir,
-        rawPath: req.params[0],
-        disposition: 'attachment',
-        config: streamingConfig,
-        getMimeType,
-        isPublicShare: true,
-      });
-      if (result.status === 'not_found') return sendNotFoundPage(res);
-      return;
-    }
-
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-    const host = req.headers['x-forwarded-host'] || req.get('host');
-    const basePath = req.originalUrl.split('?')[0];
-    const absoluteBaseUrl = `${protocol}://${host}${basePath}`;
-    const rawUrl = `${absoluteBaseUrl}?raw=1`;
-    const dlUrl = `${absoluteBaseUrl}?dl=1`;
-    const mimeType = getMimeType(name);
-    let captionHtml = '';
-    try {
-      const enabled = (await db.getSetting('share_caption_enabled', '0')) === '1';
-      if (enabled) {
-        const template = await db.getSetting('share_caption_text', DEFAULT_CAPTION_TEMPLATE) || DEFAULT_CAPTION_TEMPLATE;
-        const typeLabel = kind === 'image' ? 'Photo' : kind === 'video' ? 'Video' : kind === 'audio' ? 'Audio' : 'PDF';
-        const text = template.replace(/\{type\}/g, typeLabel).replace(/\{filename\}/g, name);
-        captionHtml = `<p class="caption">${escapeHtml(text)}</p>`;
-      }
-    } catch (err) {
-      console.error('Caption lookup error:', err);
-    }
-    let mediaTag = '';
-    if (kind === 'image') mediaTag = `<img src="${escapeHtml(rawUrl)}" alt="${escapeHtml(name)}">`;
-    if (kind === 'video') mediaTag = `<video src="${escapeHtml(rawUrl)}" controls playsinline preload="metadata"></video>`;
-    if (kind === 'audio') mediaTag = `<audio src="${escapeHtml(rawUrl)}" controls preload="metadata"></audio>`;
-    if (kind === 'pdf') mediaTag = `<embed src="${escapeHtml(rawUrl)}" type="application/pdf" class="pdf-embed">`;
-    let socialMeta = '';
-    if (kind === 'image') {
-      socialMeta = `
+  } catch (err) {
+    console.error('Caption lookup error:', err);
+  }
+  let mediaTag = '';
+  if (kind === 'image') mediaTag = `<img src="${escapeHtml(rawUrl)}" alt="${escapeHtml(name)}">`;
+  if (kind === 'video') mediaTag = `<video src="${escapeHtml(rawUrl)}" controls playsinline preload="metadata"></video>`;
+  if (kind === 'audio') mediaTag = `<audio src="${escapeHtml(rawUrl)}" controls preload="metadata"></audio>`;
+  if (kind === 'pdf') mediaTag = `<embed src="${escapeHtml(rawUrl)}" type="application/pdf" class="pdf-embed">`;
+  let socialMeta = '';
+  if (kind === 'image') {
+    socialMeta = `
 <meta property="og:type" content="website">
 <meta property="og:image" content="${escapeHtml(rawUrl)}">
 <meta property="og:image:secure_url" content="${escapeHtml(rawUrl)}">
@@ -604,8 +566,8 @@ function createVaultApp(options = {}) {
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:image" content="${escapeHtml(rawUrl)}">
 `;
-    } else if (kind === 'video') {
-      socialMeta = `
+  } else if (kind === 'video') {
+    socialMeta = `
 <meta property="og:type" content="video.other">
 <meta property="og:video" content="${escapeHtml(rawUrl)}">
 <meta property="og:video:secure_url" content="${escapeHtml(rawUrl)}">
@@ -617,16 +579,16 @@ function createVaultApp(options = {}) {
 <meta name="twitter:player:stream" content="${escapeHtml(rawUrl)}">
 <meta name="twitter:player:stream:content_type" content="${escapeHtml(mimeType)}">
 `;
-    } else if (kind === 'audio') {
-      socialMeta = `
+  } else if (kind === 'audio') {
+    socialMeta = `
 <meta property="og:type" content="music.song">
 <meta property="og:audio" content="${escapeHtml(rawUrl)}">
 <meta property="og:audio:type" content="${escapeHtml(mimeType)}">
 <meta name="twitter:card" content="summary">
 `;
-    }
-    res.set('Content-Type', 'text/html; charset=utf-8');
-    res.send(`<!DOCTYPE html>
+  }
+  res.set('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -668,195 +630,182 @@ ${socialMeta}
   <a class="dl-link" href="${escapeHtml(dlUrl)}">Download</a>
 </body>
 </html>`);
+});
+app.post('/create-folder', requireAdmin, async (req, res) => {
+  const { currentPath, folderName } = req.body;
+  if (!folderName || folderName.match(/[\\/]/) || folderName.includes('..')) {
+    return res.status(400).json({ error: 'Invalid folder name' });
+  }
+  const folderPath = resolveSafePath(path.join(currentPath || '', folderName));
+  if (!folderPath) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  if (fs.existsSync(folderPath)) {
+    return res.status(400).json({ error: 'Folder already exists' });
+  }
+  try {
+    fs.mkdirSync(folderPath, { recursive: true });
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to create folder' });
+  }
+});
+app.put('/rename', requireAdmin, async (req, res) => {
+  const { oldPath, newName } = req.body;
+  if (!newName || newName.match(/[\\/]/) || newName.includes('..')) {
+    return res.status(400).json({ error: 'Invalid name' });
+  }
+  const oldFullPath = resolveSafePath(oldPath);
+  if (!oldFullPath || !fs.existsSync(oldFullPath)) {
+    return res.status(404).json({ error: 'File not found' });
+  }
+  const newFullPath = path.join(path.dirname(oldFullPath), newName);
+  const normalizedRoot = path.join(UPLOAD_DIR, path.sep);
+  if (newFullPath !== UPLOAD_DIR && !newFullPath.startsWith(normalizedRoot)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  if (fs.existsSync(newFullPath)) {
+    return res.status(400).json({ error: 'Name already exists' });
+  }
+  try {
+    fs.renameSync(oldFullPath, newFullPath);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Rename failed' });
+  }
+});
+app.delete('/delete', requireAdmin, async (req, res) => {
+  const { path: itemPath } = req.body;
+  const fullPath = resolveSafePath(itemPath);
+  if (!fullPath) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  if (fullPath === UPLOAD_DIR) {
+    return res.status(400).json({ error: 'The storage root cannot be deleted' });
+  }
+  if (!fs.existsSync(fullPath)) {
+    return res.status(404).json({ error: 'File not found' });
+  }
+  const deleteRecursive = (p) => {
+    if (fs.statSync(p).isDirectory()) {
+      fs.readdirSync(p).forEach(file => {
+        deleteRecursive(path.join(p, file));
+      });
+      fs.rmdirSync(p);
+    } else {
+      fs.unlinkSync(p);
+    }
+  };
+  try {
+    deleteRecursive(fullPath);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+app.get('/settings', requireAdmin, async (req, res) => {
+  const settings = await db.getAllSettings();
+  res.json({
+    totalSpaceMB: settings.total_space_mb ? parseInt(settings.total_space_mb, 10) : null,
+    shareCaptionEnabled: settings.share_caption_enabled === '1',
+    shareCaptionText: settings.share_caption_text || DEFAULT_CAPTION_TEMPLATE
   });
-
-  app.post('/create-folder', requireAdmin, async (req, res) => {
-    const { currentPath, folderName } = req.body;
-    if (!isValidEntryName(folderName)) {
-      return res.status(400).json({ error: 'Invalid folder name' });
-    }
-    const folderPath = resolveSafePath(uploadDir, path.posix.join(String(currentPath || '').replace(/\\/g, '/'), folderName));
-    if (!folderPath) {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
-    const safety = await assertNoSymlinkEscape(uploadDir, folderPath, { mustExist: false });
-    if (!safety.ok) {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
-    if (safety.exists) {
-      return res.status(400).json({ error: 'Folder already exists' });
-    }
-    try {
-      await fs.promises.mkdir(folderPath, { recursive: true });
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ error: 'Failed to create folder' });
-    }
-  });
-
-  app.put('/rename', requireAdmin, async (req, res) => {
-    const { oldPath, newName } = req.body;
-    if (!isValidEntryName(newName)) {
-      return res.status(400).json({ error: 'Invalid name' });
-    }
-    const oldFullPath = resolveSafePath(uploadDir, oldPath);
-    if (!oldFullPath || oldFullPath === uploadDir) {
-      return res.status(404).json({ error: 'File not found' });
-    }
-    const oldSafety = await assertNoSymlinkEscape(uploadDir, oldFullPath, { mustExist: true });
-    if (!oldSafety.ok) {
-      if (oldSafety.reason === 'not_found') return res.status(404).json({ error: 'File not found' });
-      return res.status(403).json({ error: 'Forbidden' });
-    }
-    const newFullPath = path.join(path.dirname(oldFullPath), newName);
-    const normalizedRoot = uploadDir.endsWith(path.sep) ? uploadDir : uploadDir + path.sep;
-    if (newFullPath !== uploadDir && !newFullPath.startsWith(normalizedRoot)) {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
-    const newSafety = await assertNoSymlinkEscape(uploadDir, newFullPath, { mustExist: false });
-    if (!newSafety.ok) {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
-    if (newSafety.exists) {
-      return res.status(400).json({ error: 'Name already exists' });
-    }
-    try {
-      await fs.promises.rename(oldFullPath, newFullPath);
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ error: 'Rename failed' });
-    }
-  });
-
-  app.delete('/delete', requireAdmin, async (req, res) => {
-    const { path: itemPath } = req.body;
-    const fullPath = resolveSafePath(uploadDir, itemPath);
-    if (!fullPath) {
-      return res.status(403).json({ error: 'Forbidden' });
-    }
-    if (fullPath === uploadDir) {
-      return res.status(400).json({ error: 'The storage root cannot be deleted' });
-    }
-    const safety = await assertNoSymlinkEscape(uploadDir, fullPath, { mustExist: true });
-    if (!safety.ok) {
-      if (safety.reason === 'not_found') return res.status(404).json({ error: 'File not found' });
-      return res.status(403).json({ error: 'Forbidden' });
-    }
-    try {
-      await fs.promises.rm(fullPath, { recursive: true, force: false });
-      await quotaManager.refreshCommittedBytes();
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ error: error.message });
-    }
-  });
-
-  app.get('/settings', requireAdmin, async (req, res) => {
-    const settings = await db.getAllSettings();
-    res.json({
-      totalSpaceMB: settings.total_space_mb ? parseInt(settings.total_space_mb, 10) : null,
-      shareCaptionEnabled: settings.share_caption_enabled === '1',
-      shareCaptionText: settings.share_caption_text || DEFAULT_CAPTION_TEMPLATE
-    });
-  });
-
-  app.post('/settings', requireAdmin, async (req, res) => {
-    const { totalSpaceMB, shareCaptionEnabled, shareCaptionText } = req.body;
-    try {
-      if (totalSpaceMB !== undefined) {
-        if (totalSpaceMB === null || totalSpaceMB === '') {
-          await db.setSetting('total_space_mb', '');
-        } else {
-          const mb = parseInt(totalSpaceMB, 10);
-          if (isNaN(mb) || mb <= 0) {
-            return res.status(400).json({ error: 'Total space must be a positive number of MB' });
-          }
-          await db.setSetting('total_space_mb', mb);
+});
+app.post('/settings', requireAdmin, async (req, res) => {
+  const { totalSpaceMB, shareCaptionEnabled, shareCaptionText } = req.body;
+  try {
+    if (totalSpaceMB !== undefined) {
+      if (totalSpaceMB === null || totalSpaceMB === '') {
+        await db.setSetting('total_space_mb', '');
+      } else {
+        const mb = parseInt(totalSpaceMB, 10);
+        if (isNaN(mb) || mb <= 0) {
+          return res.status(400).json({ error: 'Total space must be a positive number of MB' });
         }
+        await db.setSetting('total_space_mb', mb);
       }
-      if (shareCaptionEnabled !== undefined) {
-        await db.setSetting('share_caption_enabled', shareCaptionEnabled ? '1' : '0');
-      }
-      if (shareCaptionText !== undefined) {
-        await db.setSetting('share_caption_text', shareCaptionText || DEFAULT_CAPTION_TEMPLATE);
-      }
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ error: 'Failed to save settings' });
     }
-  });
-
-  app.get('/users', requireAdmin, async (req, res) => {
-    res.json({ users: await db.listUsers() });
-  });
-
-  app.post('/users', requireAdmin, async (req, res) => {
-    const { username, password, permissions } = req.body;
-    if (!username || username.length < 3 || !/^[a-zA-Z0-9_.-]+$/.test(username)) {
-      return res.status(400).json({ error: 'Username must be at least 3 characters (letters, numbers, _ . -)' });
+    if (shareCaptionEnabled !== undefined) {
+      await db.setSetting('share_caption_enabled', shareCaptionEnabled ? '1' : '0');
     }
-    if (!password || password.length < 4) {
-      return res.status(400).json({ error: 'Password must be at least 4 characters' });
+    if (shareCaptionText !== undefined) {
+      await db.setSetting('share_caption_text', shareCaptionText || DEFAULT_CAPTION_TEMPLATE);
     }
-    if (username === adminUsername) {
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to save settings' });
+  }
+});
+const ASSIGNABLE_PERMISSIONS = ['share', 'download'];
+app.get('/users', requireAdmin, async (req, res) => {
+  res.json({ users: await db.listUsers() });
+});
+app.post('/users', requireAdmin, async (req, res) => {
+  const { username, password, permissions } = req.body;
+  if (!username || username.length < 3 || !/^[a-zA-Z0-9_.-]+$/.test(username)) {
+    return res.status(400).json({ error: 'Username must be at least 3 characters (letters, numbers, _ . -)' });
+  }
+  if (!password || password.length < 4) {
+    return res.status(400).json({ error: 'Password must be at least 4 characters' });
+  }
+  if (username === process.env.ADMIN_USERNAME) {
+    return res.status(400).json({ error: 'That username is already in use' });
+  }
+  try {
+    const existing = await db.getUser(username);
+    if (existing) {
       return res.status(400).json({ error: 'That username is already in use' });
     }
-    try {
-      const existing = await db.getUser(username);
-      if (existing) {
-        return res.status(400).json({ error: 'That username is already in use' });
+    const perms = ['view', ...(Array.isArray(permissions) ? permissions.filter(p => ASSIGNABLE_PERMISSIONS.includes(p)) : [])];
+    const hash = bcrypt.hashSync(password, 10);
+    await db.createUser(username, hash, perms);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to create user' });
+  }
+});
+app.delete('/users/:username', requireAdmin, async (req, res) => {
+  try {
+    await db.deleteUser(req.params.username);
+    res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ error: 'Failed to delete user' });
+  }
+});
+setInterval(() => {
+  try {
+    const files = fs.readdirSync(TEMP_DIR);
+    const now = Date.now();
+    files.forEach(file => {
+      const filePath = path.join(TEMP_DIR, file);
+      const stats = fs.statSync(filePath);
+      if (now - stats.mtimeMs > 3600000) {
+        fs.unlinkSync(filePath);
       }
-      const perms = ['view', ...(Array.isArray(permissions) ? permissions.filter(p => ASSIGNABLE_PERMISSIONS.includes(p)) : [])];
-      const hash = bcrypt.hashSync(password, 10);
-      await db.createUser(username, hash, perms);
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ error: 'Failed to create user' });
-    }
-  });
-
-  app.delete('/users/:username', requireAdmin, async (req, res) => {
-    try {
-      await db.deleteUser(req.params.username);
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ error: 'Failed to delete user' });
-    }
-  });
-
-  app.use((req, res) => {
-    const apiPrefixes = ['/login', '/logout', '/check-auth', '/storage', '/files/', '/upload', '/download/', '/view/', '/create-folder', '/rename', '/delete', '/settings', '/users'];
-    const wantsJson = apiPrefixes.some(prefix => req.path === prefix || req.path.startsWith(prefix));
-    if (wantsJson) {
-      return res.status(404).json({ error: 'Not found' });
-    }
-    return res.status(404).sendFile(path.join(__dirname, 'public', '404.html'));
-  });
-
-  app.use((err, req, res, next) => {
-    console.error('Unhandled request error:', err);
-    if (res.headersSent) return next(err);
-    if (err instanceof UploadError) {
-      return res.status(err.status === 499 ? 400 : err.status).json({ error: err.message });
-    }
-    return res.status(500).json({ error: 'Internal server error' });
-  });
-
-  return {
-    app,
-    uploadDir,
-    tempDir,
-    stagingDir,
-    config: streamingConfig,
-    quotaManager,
-    tempRegistry,
-    closeCleanup: () => {
-      clearInterval(cleanupInterval);
-      tempRegistry.unregisterShutdownHooks();
-    },
-  };
-}
-
+    });
+  } catch (err) {
+    console.error('Temp cleanup error:', err);
+  }
+}, 3600000);
+app.use((req, res) => {
+  const apiPrefixes = ['/login', '/logout', '/check-auth', '/storage', '/files/', '/upload', '/download/', '/view/', '/create-folder', '/rename', '/delete', '/settings', '/users'];
+  const wantsJson = apiPrefixes.some(prefix => req.path === prefix || req.path.startsWith(prefix));
+  if (wantsJson) {
+    return res.status(404).json({ error: 'Not found' });
+  }
+  return res.status(404).sendFile(path.join(__dirname, 'public', '404.html'));
+});
+app.use((err, req, res, next) => {
+  console.error('Unhandled request error:', err);
+  if (res.headersSent) return next(err);
+  if (err instanceof multer.MulterError) {
+    const message = err.code === 'LIMIT_FILE_SIZE'
+      ? `File is too large. Maximum size is ${formatBytesServer(MAX_FILE_SIZE)}.`
+      : err.message;
+    return res.status(400).json({ error: message });
+  }
+  return res.status(500).json({ error: 'Internal server error' });
+});
 const C = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
@@ -867,14 +816,13 @@ const C = {
 function color(colorName, text) {
   return `${C[colorName]}${text}${C.reset}`;
 }
-function printStartupInfo(port, streamingConfig) {
+function printStartupInfo() {
   const usingDefaultCredentials =
     process.env.ADMIN_USERNAME === DEFAULT_ADMIN_USERNAME ||
     process.env.ADMIN_PASSWORD === DEFAULT_ADMIN_PASSWORD;
   console.log('');
   console.log(color('green', `${C.bold}${BRAND.running}${C.reset}`));
-  console.log(color('cyan', `  Listening on port ${port}`));
-  console.log(color('cyan', `  Streaming I/O: highWaterMark=${streamingConfig.streamHighWaterMark}B, X-Accel-Redirect=${streamingConfig.xAccelEnabled ? streamingConfig.xAccelPrefix : 'disabled'}`));
+  console.log(color('cyan', `  Listening on port ${PORT}`));
   if (FIRST_RUN) {
     console.log(color('green', '  [MSG] - First-run setup complete: .env was created automatically.'));
   }
@@ -888,25 +836,6 @@ function printStartupInfo(port, streamingConfig) {
   }
   console.log('');
 }
-
-if (require.main === module) {
-  watchBrandIntegrity();
-  ensureEnvFile();
-  require('dotenv').config({ path: ENV_PATH });
-  ensureSessionSecret();
-
-  const PORT = process.env.SERVER_PORT || process.env.PORT || 3000;
-  const vault = createVaultApp();
-  const server = vault.app.listen(PORT, () => {
-    printStartupInfo(PORT, vault.config);
-  });
-  server.requestTimeout = vault.config.requestTimeoutMs;
-  server.headersTimeout = 60000;
-}
-
-module.exports = {
-  createVaultApp,
-  verifyBrandIntegrity,
-  BRAND,
-  INTERNAL_TEMP_DIR_NAME,
-};
+app.listen(PORT, () => {
+  printStartupInfo();
+});
