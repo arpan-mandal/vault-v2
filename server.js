@@ -43,43 +43,10 @@ function watchBrandIntegrity() {
 verifyBrandIntegrity();
 
 const ENV_PATH = path.join(__dirname, '.env');
-const DEFAULT_ADMIN_USERNAME = 'admin';
-const DEFAULT_ADMIN_PASSWORD = 'changeme';
-let FIRST_RUN = false;
+const { initializeAdminCredentials, startAdminConsole } = require('./lib/adminCredentials');
 
 function generateSessionSecret() {
   return crypto.randomBytes(48).toString('hex');
-}
-
-function ensureEnvFile() {
-  if (fs.existsSync(ENV_PATH)) return;
-  const generatedSecret = generateSessionSecret();
-  const contents = `PORT=3000\nADMIN_USERNAME=${DEFAULT_ADMIN_USERNAME}\nADMIN_PASSWORD=${DEFAULT_ADMIN_PASSWORD}\nSESSION_SECRET=${generatedSecret}\nMAX_FILE_SIZE=5368709120\n`;
-  try {
-    fs.writeFileSync(ENV_PATH, contents, { flag: 'wx', mode: 0o600 });
-    FIRST_RUN = true;
-  } catch (err) {
-    if (!fs.existsSync(ENV_PATH)) {
-      console.error(`\x1b[31mFailed to create .env: ${err.message}\x1b[0m`);
-      process.exit(1);
-    }
-  }
-}
-
-function ensureSessionSecret() {
-  if (process.env.SESSION_SECRET) return;
-  const generatedSecret = generateSessionSecret();
-  try {
-    fs.appendFileSync(
-      ENV_PATH,
-      `\nSESSION_SECRET=${generatedSecret}\n`,
-      { mode: 0o600 }
-    );
-    process.env.SESSION_SECRET = generatedSecret;
-  } catch (err) {
-    console.error(`\x1b[31mFailed to persist SESSION_SECRET: ${err.message}\x1b[0m`);
-    process.exit(1);
-  }
 }
 
 const express = require('express');
@@ -147,8 +114,11 @@ function createVaultApp(options = {}) {
   const uploadDir = path.resolve(options.uploadDir || path.join(__dirname, 'uploads'));
   const tempDir = path.resolve(options.tempDir || path.join(__dirname, 'temp'));
   const streamingConfig = options.config || loadStreamingConfig(options.env || process.env);
-  const adminUsername = options.adminUsername !== undefined ? options.adminUsername : process.env.ADMIN_USERNAME;
-  const adminPassword = options.adminPassword !== undefined ? options.adminPassword : process.env.ADMIN_PASSWORD;
+  const adminCredentials = options.adminCredentials || {
+    username: options.adminUsername ?? process.env.ADMIN_USERNAME,
+    password: options.adminPassword ?? process.env.ADMIN_PASSWORD,
+    revision: 0,
+  };
   const sessionSecret = options.sessionSecret || process.env.SESSION_SECRET || generateSessionSecret();
 
   if (!fs.existsSync(uploadDir)) {
@@ -220,6 +190,14 @@ function createVaultApp(options = {}) {
     }
   }));
 
+  app.use((req, res, next) => {
+    if (req.session.role === 'admin' && req.session.adminRevision !== adminCredentials.revision) {
+      req.session.regenerate(error => error ? next(error) : next());
+      return;
+    }
+    next();
+  });
+
   const requireAdmin = (req, res, next) => {
     if (!req.session.userId) {
       return res.status(401).json({ error: 'Unauthorized' });
@@ -256,9 +234,10 @@ function createVaultApp(options = {}) {
 
   app.post('/login', async (req, res) => {
     const { username, password } = req.body;
-    if (username && password && username === adminUsername && password === adminPassword) {
+    if (username && password && username === adminCredentials.username && password === adminCredentials.password) {
       req.session.userId = username;
       req.session.role = 'admin';
+      req.session.adminRevision = adminCredentials.revision;
       req.session.permissions = ['view', 'download', 'share'];
       return res.json({ success: true, role: 'admin', permissions: req.session.permissions });
     }
@@ -798,7 +777,7 @@ ${socialMeta}
     if (!password || password.length < 4) {
       return res.status(400).json({ error: 'Password must be at least 4 characters' });
     }
-    if (username === adminUsername) {
+    if (username === adminCredentials.username) {
       return res.status(400).json({ error: 'That username is already in use' });
     }
     try {
@@ -867,38 +846,42 @@ const C = {
 function color(colorName, text) {
   return `${C[colorName]}${text}${C.reset}`;
 }
-function printStartupInfo(port, streamingConfig) {
-  const usingDefaultCredentials =
-    process.env.ADMIN_USERNAME === DEFAULT_ADMIN_USERNAME ||
-    process.env.ADMIN_PASSWORD === DEFAULT_ADMIN_PASSWORD;
-  console.log('');
-  console.log(color('green', `${C.bold}${BRAND.running}${C.reset}`));
+const VAULT_BANNER = String.raw`
+ __     __    _    _   _ _   _____
+ \ \   / /   / \  | | | | | |_   _|
+  \ \ / /   / _ \ | | | | |   | |
+   \ V /   / ___ \| |_| | |___| |
+    \_/   /_/   \_\\___/|_____|_|
+`.trimEnd();
+
+function printStartupInfo(port, streamingConfig, { credentials, firstRun }) {
+  process.stdout.write('\x1b[2J\x1b[H');
+  console.log(color('cyan', `${C.bold}${VAULT_BANNER}${C.reset}`));
+  console.log(color('green', BRAND.running));
   console.log(color('cyan', `  Listening on port ${port}`));
   console.log(color('cyan', `  Streaming I/O: highWaterMark=${streamingConfig.streamHighWaterMark}B, X-Accel-Redirect=${streamingConfig.xAccelEnabled ? streamingConfig.xAccelPrefix : 'disabled'}`));
-  if (FIRST_RUN) {
-    console.log(color('green', '  [MSG] - First-run setup complete: .env was created automatically.'));
+  if (firstRun) console.log('  First-run setup complete. Vault created .env.');
+  if (credentials.showGenerated) {
+    console.log(color('yellow', `${C.bold}\n  VAULT ADMIN LOGIN\n  =================\n  USERNAME  ${credentials.username}\n  PASSWORD  ${credentials.password}\n${C.reset}`));
   }
-  if (usingDefaultCredentials) {
-    console.log('');
-    console.log(color('green', '  [MSG] - Running it for the first time? Change the default credentials in .env'));
-    console.log(color('yellow', '  [WARN] - Default admin credentials are still active: admin / changeme'));
-    console.log(color('yellow', '  [WARN] - Restart the server after editing .env.'));
-  } else {
-    console.log(color('green', '  [MSG] - Custom admin credentials detected.'));
-  }
-  console.log('');
+  console.log('  Change credentials with SETpassword "new password" or SETusername "new-username".');
+  console.log('  You can also edit ADMIN_USERNAME and ADMIN_PASSWORD in .env, then restart Vault.\n');
 }
 
 if (require.main === module) {
   watchBrandIntegrity();
-  ensureEnvFile();
+  const admin = initializeAdminCredentials(ENV_PATH);
   require('dotenv').config({ path: ENV_PATH });
-  ensureSessionSecret();
 
   const PORT = process.env.SERVER_PORT || process.env.PORT || 3000;
-  const vault = createVaultApp();
+  const db = require('./db');
+  const vault = createVaultApp({ db, adminCredentials: admin.credentials, sessionSecret: admin.sessionSecret });
   const server = vault.app.listen(PORT, () => {
-    printStartupInfo(PORT, vault.config);
+    printStartupInfo(PORT, vault.config, admin);
+    startAdminConsole(admin.credentials, {
+      usernameInUse: username => db.getUser(username),
+      onInterrupt: () => process.kill(process.pid, 'SIGINT'),
+    });
   });
   server.requestTimeout = vault.config.requestTimeoutMs;
   server.headersTimeout = 60000;

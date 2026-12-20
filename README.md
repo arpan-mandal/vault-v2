@@ -52,47 +52,24 @@ node server.js
 
 On the first start, the application automatically creates its `.env` file and required runtime directories.
 
-## First Login
+## First Login and Admin Credentials
 
-The default credentials are:
+On a fresh installation, Vault generates an administrator username and a unique random password. It displays them in the server console beneath the VAULT banner. Vault displays its generated login on subsequent startups until either credential changes. An older installation using the legacy shared password receives a new random password at startup.
 
-```text
-Username: admin
-Password: changeme
-```
-
-Change these immediately after the first startup.
-
-Open:
+Change the credentials while Vault is running by entering commands in the server console:
 
 ```text
-.env
+SETpassword "a-long-unique-password"
+SETusername "exampleusername"
 ```
 
-and update:
+Vault saves the changes in `.env` and signs out existing administrator sessions. Repeat the normal sign-in with the updated credentials. You can also set `ADMIN_USERNAME` and `ADMIN_PASSWORD` in `.env` and restart Vault. On a clean installation, Vault adopts administrator credentials supplied by provisioning if present.
 
-```env
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=changeme
-```
-
-Restart the server after making changes.
-
-A random session secret is generated automatically during the first startup and stored in `.env`. It is reused on future restarts.
+Restrict access to the server console and its logs. Startup output includes the generated password while the generated login is active, and the hosting panel may log entered commands.
 
 ## Configuration
 
-The generated `.env` contains the main application settings.
-
-Example:
-
-```env
-ADMIN_USERNAME=admin
-ADMIN_PASSWORD=changeme
-SESSION_SECRET=generated-automatically
-MAX_FILE_SIZE=5368709120
-PORT=3000
-```
+The generated `.env` contains the administrator login, a persistent random `SESSION_SECRET`, `MAX_FILE_SIZE=5368709120` and `PORT=3000`.
 
 ### Upload Size
 
@@ -247,7 +224,7 @@ data/
 
 After installation:
 
-* Change the default admin username and password.
+* Keep administrator credentials and server console history private.
 * Keep `.env` private.
 * Use HTTPS when exposing the application publicly.
 
